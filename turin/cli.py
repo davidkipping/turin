@@ -51,6 +51,7 @@ _BOOL_FLAGS = {
     "--replot": "replot",
     "--oblate": "oblate",
     "--mle": "mle",
+    "--flow": "flow",
 }
 _VALUE_FLAGS = {
     "--chains": "chains",
@@ -111,6 +112,18 @@ usage: turin --KOI-448.02 [options]
                           peak's box, then differential-evolution steps
                           on the period, epoch and transit shape
   --seed=N                random seed, a non-negative integer (default 0)
+  --flow                  LinEph fit only: sample in the coordinates of a
+                          normalizing flow (anvil.flow) trained for this fit
+                          from the prior, with the ensemble kernel (--chains
+                          walkers). For curved (b, k, rho*) degeneracies;
+                          on Kepler/TESS LinEph fits it matched the default
+                          posterior in ~4-10 min. If the flow trains poorly
+                          (importance efficiency < 0.05) the fit falls back
+                          to the default sampler. The TTV fit is unchanged
+                          (--sampler and grid-Gibbs as usual): on TTV the
+                          flow missed rare timing modes and failed from ~40
+                          dimensions. Not with --oblate, --ld=collapsed,
+                          --mle or Gaia targets (not measured there)
 
   --bprior=transiting|nongrazing|box   (b, k) prior (default transiting)
   --nongrazing            alias for --bprior=nongrazing
@@ -258,6 +271,8 @@ class Args:
     oblate: bool = False
     #: --mle: a maximum-likelihood fit instead of sampling (turin.mle)
     mle: bool = False
+    #: --flow: the LinEph fit samples in a trained flow's coordinates
+    flow: bool = False
     #: Gaussian prior on log10(rho*/kg m^-3): (mean, sigma), or None
     rhostar: tuple | None = None
     modes: tuple = MODES
@@ -343,7 +358,8 @@ def parse_args(argv=None):
     for mode in args.modes:
         _choice("modes", mode, MODES)
     problem = (gaia_problem(args) or mle_problem(args) or oblate_problem(args)
-               or law_problem(args) or collapsed_ld_problem(args))
+               or law_problem(args) or collapsed_ld_problem(args)
+               or flow_problem(args))
     if problem:
         _fail(problem)
     if args.tag is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", args.tag):
@@ -481,6 +497,33 @@ def oblate_problem(args):
     if args.geometry != "circular":
         return ("--oblate needs --geometry=circular: elome's oblate kernel "
                 "is on its tau route")
+    return None
+
+
+def flow_problem(args):
+    """Why ``--flow`` cannot run in this combination, or None.
+
+    The flow was measured (2026-11-21/22, anvil 0.13.2) on quadratic,
+    sampled-LD, round LinEph fits of Kepler and TESS targets only; the
+    combinations below were not measured, or cannot work. Checked here and
+    again by the pipeline.
+    """
+    if not getattr(args, "flow", False):
+        return None
+    if getattr(args, "mle", False):
+        return "--flow is a sampler option; --mle does not sample"
+    if is_gaia_target(getattr(args, "target", None)):
+        return ("--flow is not available for Gaia targets: their LinEph fit "
+                "moves the period and epoch with grid-Gibbs and "
+                "differential-evolution steps, which act in the target's "
+                "coordinates, not the flow's")
+    if "lineph" not in args.modes:
+        return ("--flow applies to the LinEph fit only, and --modes leaves "
+                "it out")
+    if getattr(args, "oblate", False):
+        return "--flow has not been measured on --oblate fits"
+    if getattr(args, "ld", "sampled") == "collapsed":
+        return "--flow has not been measured with --ld=collapsed"
     return None
 
 

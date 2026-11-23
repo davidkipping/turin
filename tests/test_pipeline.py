@@ -1056,3 +1056,124 @@ def test_mle_oblate_fits_the_round_model_too(tmp_path, fake_target):
     assert -1e-2 < dlnL < 5.0
     assert float(cmp["dBIC"][0]) > 0
     assert "oblate vs round: dlnL" in "\n".join(logs)
+
+
+# -- --flow (LinEph in a trained flow's coordinates) ---------------------
+
+@pytest.fixture
+def quick_flow(monkeypatch):
+    """A cheap stand-in for ``anvil.flow.train``: a short fit to a ball of
+    draws about the MAP in u, with no SMC. The flow is a poor fit, but sampling in
+    any fixed flow is exact, which is all the plumbing tests need; the gate
+    is lowered so it is used. The ensemble runs a few dozen iterations."""
+    import anvil.flow
+    from turin import sampling
+
+    calls = []
+    real_train = anvil.flow.train
+
+    def train(target, *, seed=0, progress=False):
+        from turin import seeding
+
+        calls.append(target.dim)
+        rng = np.random.default_rng(seed)
+        best = seeding.find_map(target, rng.standard_normal((64, target.dim)),
+                                seed=seed)
+        draws = np.asarray(best.u) + 0.05 * rng.standard_normal(
+            (4096, target.dim))
+        return real_train(target, draws=draws, rounds=0, seed=seed,
+                          fit_kwargs={"max_steps": 100})
+
+    monkeypatch.setattr(anvil.flow, "train", train)
+    monkeypatch.setattr(pipeline, "FLOW_MIN_EFFICIENCY", 0.0)
+    original = sampling.SamplerConfig.for_mode
+
+    def for_mode(self, dim):
+        self.ensemble_warmup, self.ensemble_samples = 20, 40
+        return original(self, dim)
+
+    monkeypatch.setattr(sampling.SamplerConfig, "for_mode", for_mode)
+    return calls
+
+
+def test_flow_lineph_end_to_end_and_ttv_keeps_its_sampler(
+        tmp_path, fake_target, quick_flow):
+    """--flow: the LinEph fit trains a flow, saves it, samples with the
+    ensemble in its coordinates and writes the usual products in physical
+    units; the TTV fit after it runs ChEES with grid-Gibbs as without
+    --flow."""
+    out = str(tmp_path)
+    logs = []
+    assert pipeline.run(_args(tmp_path, flow=True, modes=("lineph", "ttv")),
+                        log=logs.append) in FINISHED
+    text = "\n".join(logs)
+    assert len(quick_flow) == 1                       # LinEph only
+    assert "sampling: ensemble in the flow's coordinates, 32 walkers" in text
+    assert os.path.exists(os.path.join(out, "KOI-1.01_lineph_flow.npz"))
+
+    lin = outputs.load_resume(out, "KOI-1.01", "lineph")
+    assert lin.flow and not lin.flow_refused and lin.sampler == "ensemble"
+    ttv = outputs.load_resume(out, "KOI-1.01", "ttv")
+    assert not ttv.flow and ttv.sampler == "chees" and ttv.gibbsgrid == "on"
+
+    # draws are recorded in the target's coordinates: physical k near truth
+    rows = _summary_rows(os.path.join(out, "KOI-1.01_lineph_summary.csv"))
+    assert abs(float(rows["k"]["Median"]) - K_TRUE) < 0.03
+    with tarfile.open(os.path.join(out, "KOI-1.01_lineph_chains.csv.tar.gz")) as tar:
+        body = tar.extractfile(tar.getmembers()[0]).read().decode().splitlines()
+    assert len(body) == 2 + 32 * 40
+
+
+def test_a_flow_lineage_resumes_in_its_flow_and_never_drops_it(
+        tmp_path, fake_target, quick_flow):
+    assert pipeline.run(_args(tmp_path, flow=True), log=lambda m: None) \
+        in FINISHED
+    logs = []
+    assert pipeline.run(_args(tmp_path, flow=True, extend1=True),
+                        log=logs.append) in FINISHED
+    assert len(quick_flow) == 1                       # reloaded, not retrained
+    assert any("flow: continuing in KOI-1.01_lineph_flow.npz" in l
+               for l in logs)
+    with pytest.raises(SystemExit, match="flow=True"):
+        pipeline.run(_args(tmp_path, extend1=True), log=lambda m: None)
+    os.remove(os.path.join(str(tmp_path), "KOI-1.01_lineph_flow.npz"))
+    with pytest.raises(SystemExit, match="lineph_flow.npz is missing"):
+        pipeline.run(_args(tmp_path, flow=True, extend1=True),
+                     log=lambda m: None)
+
+
+def test_a_poorly_trained_flow_falls_back_to_the_default_sampler(
+        tmp_path, fake_target, quick_flow, monkeypatch):
+    monkeypatch.setattr(pipeline, "FLOW_MIN_EFFICIENCY", 2.0)  # never met
+    logs = []
+    assert pipeline.run(_args(tmp_path, flow=True), log=logs.append) \
+        in FINISHED
+    assert any("uses the default sampler (chees) instead" in l for l in logs)
+    state = outputs.load_resume(str(tmp_path), "KOI-1.01", "lineph")
+    assert not state.flow and state.flow_refused and state.sampler == "chees"
+    assert not os.path.exists(os.path.join(str(tmp_path),
+                                           "KOI-1.01_lineph_flow.npz"))
+    # asked again with --flow, the lineage continues as it was sampled
+    assert pipeline.run(_args(tmp_path, flow=True, extend1=True),
+                        log=lambda m: None) in FINISHED
+    assert len(quick_flow) == 1
+
+
+def test_flow_is_not_added_to_an_existing_lineage(tmp_path, fake_target):
+    assert pipeline.run(_args(tmp_path), log=lambda m: None) in FINISHED
+    with pytest.raises(SystemExit, match="flow=False"):
+        pipeline.run(_args(tmp_path, flow=True, extend1=True),
+                     log=lambda m: None)
+
+
+@pytest.mark.parametrize("over,pattern", [
+    (dict(modes=("ttv",)), "LinEph fit only"),
+    (dict(oblate=True, law="hybrid4"), "--oblate"),
+    (dict(ld="collapsed"), "collapsed"),
+    (dict(mle=True), "does not sample"),
+])
+def test_flow_refusals_reach_the_pipeline(tmp_path, fake_target, over,
+                                          pattern):
+    with pytest.raises(SystemExit, match=pattern):
+        pipeline.run(_args(tmp_path, flow=True, **over), log=lambda m: None)
+    assert not any(tmp_path.iterdir())

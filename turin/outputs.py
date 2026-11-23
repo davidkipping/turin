@@ -407,6 +407,15 @@ class ResumeState:
     #: :meth:`check_box`; ``()`` for Kepler and TESS, and for a Gaia state
     #: written before the box was the seeded peak's (0.1.102's +-0.1 d).
     box: tuple = ()
+    #: whether the chains were sampled in a trained flow's coordinates
+    #: (``--flow``, LinEph). Defaulted to False because every state written
+    #: before it existed was not; the flow itself is the lineage's
+    #: ``{target}_lineph_flow.npz``, and a resume needs that same flow.
+    flow: bool = False
+    #: ``--flow`` was asked for but the flow trained too poorly to use, so
+    #: this lineage was sampled without it; a resume with ``--flow``
+    #: continues it that way rather than refusing.
+    flow_refused: bool = False
 
     def check_box(self, box):
         """Refuse to continue a Gaia lineage sampled in a different
@@ -432,8 +441,10 @@ class ResumeState:
                 f"{tuple(self.bands)}, but the light curve now gives "
                 f"{tuple(bands)}; use --fresh to start over")
 
-    GUARDS = ("b_prior", "profile_mode", "geometry", "sampler", "ttv_max",
-              "gibbsgrid", "ld", "law", "oblate", "rhostar")
+    #: ``flow`` before ``sampler``: --flow changes the sampler too, and the
+    #: flow is the choice the user made
+    GUARDS = ("b_prior", "profile_mode", "geometry", "flow", "sampler",
+              "ttv_max", "gibbsgrid", "ld", "law", "oblate", "rhostar")
 
     def check_model_rev(self, log=None):
         """Refuse to continue chains sampled under an older likelihood.

@@ -125,16 +125,77 @@ def _gibbsgrid(mode, args):
             and args.gibbsgrid == "on" else "off")
 
 
+#: ``--flow``: a flow whose importance efficiency (anvil's FlowReport) is
+#: below this is not used, and the fit falls back to the default sampler.
+#: Measured (anvil 0.13.2, 2026-11-21/22): all 17 LinEph flows (16 targets)
+#: trained at 0.29-0.975 and converged, so none came near the cut; it is
+#: set from the 14 TTV flows, of which all 5 at <= 0.013 failed (R-hat
+#: 1.16-3.08) and 8 of the 9 at >= 0.053 converged. Efficiency is
+#: necessary, not sufficient: the ninth (TOI-4632.01 TTV, seed 1) trained
+#: at 0.727 and ended at R-hat 1.0101.
+FLOW_MIN_EFFICIENCY = 0.05
+
+
+def _use_flow(mode, args):
+    """Whether ``--flow`` applies to this fit: LinEph only."""
+    return bool(getattr(args, "flow", False)) and mode == "lineph"
+
+
+def _flow_for_fit(target_obj, path, prior_state, args, log):
+    """The flow this fit samples in, or None if it should fall back.
+
+    A lineage sampled in a flow is continued in that same flow, read from
+    ``path`` (anvil refuses a resume in another flow's coordinates). A fresh
+    fit trains one from the prior with anvil's defaults and saves it there.
+    """
+    import anvil.flow
+
+    if prior_state is not None and getattr(prior_state, "flow", False):
+        if not os.path.exists(path):
+            raise SystemExit(
+                f"turin: this lineage was sampled in a flow, but "
+                f"{os.path.basename(path)} is missing, and the chains cannot "
+                "be continued in another flow's coordinates; use --fresh")
+        flow = anvil.flow.Flow.load(path)
+        log(f"  flow: continuing in {os.path.basename(path)} "
+            f"(fingerprint {flow.fingerprint})")
+        return flow
+    log(f"  flow: training for this fit (SMC from the prior, then ensemble "
+        f"refinement rounds; anvil defaults), dim {target_obj.dim}...")
+    t0 = time.perf_counter()
+    try:
+        flow = anvil.flow.train(target_obj, seed=args.seed, progress=False)
+    except Exception as exc:
+        log(f"  flow: training failed ({type(exc).__name__}: {exc}); "
+            "sampling without it")
+        return None
+    log(f"  flow: trained in {time.perf_counter() - t0:.0f}s")
+    for line in str(flow.report).splitlines():
+        log(f"  {line}")
+    eff = float(flow.report.is_efficiency)
+    if not eff >= FLOW_MIN_EFFICIENCY:
+        log(f"  flow: importance efficiency {eff:.4f} < "
+            f"{FLOW_MIN_EFFICIENCY:g}: the flow does not fit this posterior "
+            "(every such flow measured failed to converge), so this fit "
+            f"uses the default sampler ({args.sampler}) instead")
+        return None
+    flow.save(path)
+    log(f"    wrote {os.path.basename(path)}")
+    return flow
+
+
 def run(args, log=print):
     """Run every requested fit for one target. Returns a process exit code."""
     _caps.require_anvil()        # before anything touches the disk
-    from .cli import (collapsed_ld_problem, gaia_problem, is_gaia_target,
-                      law_problem, mle_problem, oblate_problem, resolve_ld)
+    from .cli import (collapsed_ld_problem, flow_problem, gaia_problem,
+                      is_gaia_target, law_problem, mle_problem,
+                      oblate_problem, resolve_ld)
 
     resolve_ld(args)
     _caps.require_elome_for_law(args.law)
     problem = (gaia_problem(args) or mle_problem(args) or oblate_problem(args)
-               or law_problem(args) or collapsed_ld_problem(args))
+               or law_problem(args) or collapsed_ld_problem(args)
+               or flow_problem(args))
     if problem:
         raise SystemExit(f"turin: {problem}")
     _outputs.set_run_status("")
@@ -744,11 +805,18 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
             args, prepared, centering, outdir, lineph_ml, log=log,
             outcome=outcome):
         return None
+    # --flow: the LinEph fit samples with the ensemble in a flow's
+    # coordinates, unless this lineage already fell back without one
+    use_flow = _use_flow(mode, args) and not (
+        prior_state is not None
+        and getattr(prior_state, "flow_refused", False))
+    flow_refused = _use_flow(mode, args) and not use_flow
+    sampler = "ensemble" if use_flow else args.sampler
     if prior_state is not None:
         prior_state.check_model_rev(log=log)
         prior_state.check(
             b_prior=args.b_prior, geometry=args.geometry,
-            sampler=args.sampler, ttv_max=args.ttv_max_days,
+            sampler=sampler, ttv_max=args.ttv_max_days, flow=use_flow,
             # "auto" is a request to measure, not a model choice, so it can
             # never conflict with what a previous run resolved to
             profile_mode=(None if args.profile_mode == "auto"
@@ -907,12 +975,20 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
             for b in layout.bands}
     v0 = _seeding.initial_model_vector(layout, prepared.eph, shape=shape0,
                                        dtau=seeds)
-    cfg = _sampling.SamplerConfig(
-        sampler=args.sampler, n_chains=args.chains, n_warmup=args.warmup,
-        n_samples=args.samples, max_samples=args.max_samples,
-        max_leapfrog=args.max_leapfrog, seed=args.seed).for_mode(layout.dim)
+    def sampler_config(sampler):
+        # in a flow the ensemble runs --chains walkers (512 by default: the
+        # setting measured, and the default fit's chain count)
+        return _sampling.SamplerConfig(
+            sampler=sampler, n_chains=args.chains, n_warmup=args.warmup,
+            n_samples=args.samples, max_samples=args.max_samples,
+            max_leapfrog=args.max_leapfrog, seed=args.seed,
+            **({"n_walkers": args.chains} if use_flow else {})
+        ).for_mode(layout.dim)
+
+    cfg = sampler_config(sampler)
 
     resume_for_anvil = None
+    fresh_start = False                      # chains start from the MAP
     if prior_state is not None and \
             prior_state.anvil_state_path and \
             os.path.exists(prior_state.anvil_state_path):
@@ -925,6 +1001,7 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
         u0 = mx.array(np.asarray(prior_state.last_u, dtype=np.float32))
         log(f"  restarting from the previous {u0.shape[0]} final positions")
     else:
+        fresh_start = True
         rng = np.random.default_rng(args.seed)
         log("  finding the MAP from 128 starts (anvil.optimize)...")
         u_starts = (transform.from_model_np(v0)[None, :]
@@ -989,12 +1066,36 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
         log("    chains spread over the Laplace approximation at the MAP"
             + (" (Hessian not usable: a 1e-3 ball instead)" if n_flat is None
                else f" ({n_flat} flat direction(s) capped)"))
-    if u0 is not None:
+    if u0 is not None and not (prior_state is not None
+                               and getattr(prior_state, "flow", False)):
+        # (a flow lineage's stored positions are in the flow's coordinates;
+        # the precision check is the target's, and ran when it began)
         _sampling.check_precision(target_obj, u0, log=log,
                                   strict=not args.no_strict_precision)
 
+    # --flow: train (or reload) the flow, then sample the same target in its
+    # coordinates; draws are recorded in the target's own, so everything
+    # downstream (products, certify) is unchanged
+    sample_target = target_obj
+    if use_flow:
+        flow = _flow_for_fit(
+            target_obj, _outputs.product_path(outdir, target, mode, "flow",
+                                              "npz"),
+            prior_state, args, log)
+        if flow is None:
+            use_flow, flow_refused, sampler = False, True, args.sampler
+            cfg = sampler_config(sampler)
+            if fresh_start and u0.shape[0] != cfg.n_chains:
+                u0 = map_res.ball(cfg.n_chains, seed=args.seed + 1)
+        else:
+            sample_target = flow.wrap(target_obj)
+            if fresh_start:
+                u0 = flow.start(cfg.n_chains, seed=args.seed + 1)
+            log(f"  sampling: ensemble in the flow's coordinates, "
+                f"{cfg.n_chains} walkers")
+
     # ---- sample, exporting after every round
-    state_holder = {}
+    state_holder = {"flow": use_flow, "flow_refused": flow_refused}
 
     # The chains tarball and the PDFs are the expensive products; they are
     # written after round 0 (so a long run shows something early), then at
@@ -1051,7 +1152,7 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
                                 batch=4096, seed=args.seed)
 
     results, verdict, total = _sampling.run_rounds(
-        target_obj, list(layout.names), u0, cfg, log=log, on_round=on_round,
+        sample_target, list(layout.names), u0, cfg, log=log, on_round=on_round,
         resume_state=resume_for_anvil, move=move)
 
     cert = _sampling.certify(target_obj, results, list(layout.names), log=log)
@@ -1493,7 +1594,9 @@ def _export_all(mode, args, prepared, epoch_data, centering, orders, layout,
         target=target, mode=mode, turin_version=__version__,
         launch_command=_outputs.launch_command(), tag=args.tag,
         b_prior=layout.b_prior, profile_mode=pl_mode,
-        geometry=args.geometry, sampler=args.sampler,
+        geometry=args.geometry, sampler=cfg.sampler,
+        flow=bool(state_holder.get("flow", False)),
+        flow_refused=bool(state_holder.get("flow_refused", False)),
         model_rev=_MODEL_REV, gibbsgrid=_gibbsgrid(mode, args),
         ld=layout.ld, law=layout.law, oblate=layout.oblate,
         rhostar=layout.rhostar, exposures=_exposures(prepared),

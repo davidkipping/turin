@@ -43,7 +43,11 @@ from dataclasses import dataclass
 #: *positions* through ``ResumeState.with_positions``).
 #: 0.9.0 since turin 0.1.71: ``anvil.optimize`` finds the fit's best point
 #: and the Laplace starts (``seeding.find_map``), replacing turin's own Adam.
-MIN_ANVIL = (0, 9, 0)
+#: 0.14.0 since turin 0.1.110: ``--flow`` (``anvil.flow``, 0.13.0), with
+#: 0.13.1's flow-specific resume tag, 0.13.3's training-set fixes (repeated
+#: rows kept, lost walkers left out) and 0.14.0's ``Flow.save`` keeping the
+#: report and pool, which a resumed fit logs and starts from.
+MIN_ANVIL = (0, 14, 0)
 
 UPGRADE_HINT = ('pip install -U "anvil-mcmc @ '
                 'git+https://github.com/davidkipping/anvil.git"')
@@ -127,7 +131,7 @@ class Capabilities:
             f"  anvil {self.anvil_version}, elome {self.elome_version}",
             f"  {'yes' if ok else 'NO ':3s}  anvil >= {need} (resume, state "
             "save/load, per-chain divergences, with_positions, bounded "
-            "diagnose, lost-chain judgement)"
+            "diagnose, lost-chain judgement, flow mode)"
             + ("" if ok else f"  ->  {UPGRADE_HINT}"),
             f"  {'yes' if self.elome_flux_dev_from_tau else 'no ':3s}  "
             "elome tau-input kernel"

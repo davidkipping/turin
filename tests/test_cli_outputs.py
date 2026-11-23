@@ -157,6 +157,35 @@ def test_law_flag_defaults_to_quadratic_and_accepts_hybrid4():
     assert "law" in outputs.ResumeState.GUARDS
 
 
+def test_flow_parses_with_lineph_and_keeps_both_modes():
+    assert not cli.parse_args(["--KOI-1.01"]).flow
+    a = cli.parse_args(["--KOI-1.01", "--flow"])
+    assert a.flow and a.modes == ("lineph", "ttv") and a.sampler == "chees"
+    assert outputs.ResumeState.flow is False
+    assert outputs.ResumeState.flow_refused is False
+    guards = outputs.ResumeState.GUARDS
+    assert "flow" in guards and "flow_refused" not in guards
+    # the flow guard speaks first: --flow changes the sampler too
+    assert guards.index("flow") < guards.index("sampler")
+
+
+@pytest.mark.parametrize("extra,pattern", [
+    (["--modes=ttv"], "LinEph fit only"),
+    (["--mle"], "does not sample"),
+    (["--oblate", "--law=hybrid4", "--modes=lineph"], "--oblate"),
+    (["--ld=collapsed", "--modes=lineph"], "collapsed"),
+])
+def test_flow_refusals(extra, pattern):
+    with pytest.raises(SystemExit, match=pattern):
+        cli.parse_args(["--KOI-1.01", "--flow", *extra])
+
+
+def test_flow_is_refused_for_gaia():
+    with pytest.raises(SystemExit, match="Gaia"):
+        cli.parse_args(["--GaiaDR3-123", "--flow", "--period=3", "--t0=1",
+                        "--T14=2", "--depth=500"])
+
+
 def test_oblate_implies_collapsed_unless_sampled_is_asked_for():
     a = cli.parse_args(["--KOI-1.01", "--oblate", "--law=hybrid4",
                         "--modes=lineph"])

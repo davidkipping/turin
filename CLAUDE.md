@@ -131,7 +131,10 @@ fix; 0.4.0's fix for a target mutated between `run` calls never applied
 (turin's target is static -- grid-Gibbs moves positions); any turin change
 that does mutate the target between segments relies on it and is covered
 by 0.7.1 already. **`MIN_ANVIL` is 0.9.0 since turin 0.1.71**, for
-`anvil.optimize` (see "The MAP search" below). **turin must always run
+`anvil.optimize` (see "The MAP search" below). **`MIN_ANVIL` is 0.14.0
+since turin 0.1.110**, for `--flow` (`anvil.flow`, with 0.13.1's resume tag,
+0.13.3's training-set fixes and 0.14.0's `Flow.save` keeping report and
+pool); developed and tested on 0.14.1. **turin must always run
 against the packages as currently published on GitHub.** When turin starts relying on a new
 upstream feature, raise `MIN_ANVIL` in the same change; do not add
 detection plus a fallback.
@@ -164,6 +167,7 @@ turin/
   seeding.py      template-sweep tau seeds; MAP and chain starts via anvil.optimize
   mle.py          --mle: maximum likelihood (LinEph round/oblate, then TTV), LD profiled, best fit only
   sampling.py     anvil driver, convergence loop, diagnostics, trapped-chain checks
+                  (--flow: pipeline wraps the LinEph target in an anvil flow first)
   gibbs.py        grid-Gibbs: exact per-epoch timing move between ChEES segments;
                   Gaia: the (dP, dtau0) grid move and differential-evolution steps
   ldmarg.py       --ld=collapsed: LD integrated out (MarginalLDLogProb), q1,q2 drawn after (OmegaSampler)
@@ -1114,6 +1118,43 @@ the move, and must turn it off rather than leave it running.
   changing the move. It does **not** fix
   the separate grazing/non-grazing bimodality in (k, b), which still holds
   shape R-hat up on low-SNR targets.
+
+### Flow mode (`--flow`, LinEph only, 0.1.110)
+
+Built on the user's request after a comparison they asked for (wrapper
+`run_flow.py`, 2026-11-21/22, anvil 0.13.2). The LinEph fit trains a flow
+with `anvil.flow.train(target_obj, seed=args.seed)` (SMC from the prior, 4
+ensemble refinement rounds, anvil defaults), saves it as
+`<T>_lineph_flow.npz`, and runs the ensemble (`--chains` walkers, turin's
+ensemble warmup/draws) on `flow.wrap(target_obj)` from `flow.start`.
+anvil records draws through `FlowTarget.to_base`, so the chain, the
+log-probabilities and every product are in turin's u-space as before;
+`certify` and `check_precision` take the unwrapped target. What stays in
+the flow's coordinates: `results.final_state["u"]` (so `ResumeState.last_u`)
+and anvil's resume state, which checks the flow's `resume_tag` -- a resume
+reloads the saved flow and refuses if it is gone.
+
+- **Gate** `pipeline.FLOW_MIN_EFFICIENCY` = 0.05 on the report's
+  importance efficiency; below it (or if training raises) the fit falls
+  back to `args.sampler` and `ResumeState.flow_refused` is set, so a later
+  `--flow` resume continues it without a flow instead of refusing. LinEph
+  flows measured 0.29-0.975 (17 of 17 converged); the cut is from TTV
+  flows (all 5 at <= 0.013 failed). Efficiency is necessary, not
+  sufficient (TOI-4632.01 TTV seed 1: 0.727, R-hat 1.0101).
+- **Guards:** `flow` is in `GUARDS`, ahead of `sampler` so the message
+  names the flag the user chose. TTV under `--flow` runs `args.sampler` with
+  grid-Gibbs exactly as without it (its state records `flow=False`).
+- **Refused** (`cli.flow_problem`, CLI and pipeline): TTV-only modes,
+  `--mle`, Gaia (its Gibbs/DE moves act in target coordinates),
+  `--oblate` and `--ld=collapsed` (not measured; lift only after measuring).
+- **Why not TTV:** lost rare far timing modes grid-Gibbs finds (KOI-5162.01
+  0.9% -> 0.07%, KOI-4848.01 0.36% -> 0; KOI-7776.01's 14% kept) and failed
+  at 30-73 dimensions. ChEES in flow coordinates was worse than the
+  ensemble in the grazing tail. And the default sampler's own far tail is
+  seed-dependent (TOI-4632.01, two default seeds: k sd 0.038/0.031 LinEph,
+  0.030/0.040 TTV), so a tail difference of that size is not a flow fault.
+- Tests stand a 100-step fit to a ball at the MAP in for `train`
+  (`test_pipeline.quick_flow`): exact for any flow, seconds instead of SMC.
 
 ### Gaia epoch photometry (0.1.101-0.1.108)
 

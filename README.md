@@ -646,6 +646,49 @@ left both unconverged at the draw cap, while every 25 converged both about
 the timing posteriors. `--gibbsgrid=off` gives independent ChEES chains only. The setting is a resume guard, so a lineage
 cannot pool chains drawn both ways.
 
+### Flow mode for LinEph (`--flow`)
+
+Transit posteriors are curved: `b` and `k` form a hockey stick (flat, then a
+steep grazing arm), and `b` against the stellar density a thin arc. ChEES and
+the ensemble both whiten linearly, so a curved posterior costs them many
+draws. `--flow` makes the LinEph fit sample in the coordinates of a
+normalizing flow (anvil's `anvil.flow`): a bijection trained for this fit,
+from SMC draws that start at the prior and then a few ensemble refinement
+rounds, which maps the curved posterior onto something close to a Gaussian.
+The ensemble (stretch and differential-evolution moves, `--chains` walkers)
+samples there. Sampling in any fixed flow is exact: the flow's Jacobian is in
+the density, the priors are unchanged, and the draws are recorded in turin's
+own coordinates, so every product, the float32 certificate and the
+convergence gates are the usual ones. The flow is saved as
+`<T>_lineph_flow.npz`, and a resumed or extended fit continues in that same
+flow (it refuses if the file is gone). `--flow` is a resume guard.
+
+The training report (fit gain over whitening, importance efficiency) is
+logged. **A flow with importance efficiency below 0.05 is not used**: the
+fit falls back to the default sampler and says so, and the lineage stays a
+default one. No LinEph flow measured came near that (0.29-0.975); it is set
+from TTV flows, where every one at 0.013 or below failed. A high efficiency
+does not guarantee convergence, so R-hat stays the check.
+
+Measured (2026-11-21/22, anvil 0.13.2, one seed each): all 17 LinEph flow
+fits on 16 Kepler and TESS targets converged, in 4-10 minutes including 2-7
+minutes of training. On the 9 compared parameter by parameter against
+default fits of the same data, medians agreed within 0.014 sd, 16-84%
+widths within 0.99-1.01x and grazing fractions within 0.003. The far grazing tail (beyond the 99th percentile in `k`) is where
+runs differ, but there two seeds of the default sampler differ as much
+(TOI-4632.01: `k`'s sd 0.038 and 0.031), so `k`'s standard deviation is soft
+whichever sampler is used; quote its percentiles.
+
+**The TTV fit is not run in a flow**, and runs as without `--flow` (`--sampler`
+and grid-Gibbs as usual). Measured on 14 TTV flow fits: the flow kept a 14%
+second timing mode (KOI-7776.01) but lost rarer ones that grid-Gibbs finds
+(KOI-5162.01 0.9% to 0.07%, KOI-4848.01 0.36% to 0); five fits failed
+outright, four at 42-73 dimensions and KOI-2271.01 at 30 (importance
+efficiency <= 0.013, R-hat 1.16-3.08), and a sixth ended at R-hat 1.0101. ChEES in
+the flow's coordinates was worse than the ensemble in the grazing tail.
+Not available with `--oblate`, `--ld=collapsed` (not measured), `--mle` or
+Gaia targets (whose moves act in the target's coordinates).
+
 ### Gaia epoch photometry
 
 A Gaia source is a target of the form `--GaiaDR3-<source_id>`. No archive
@@ -750,6 +793,8 @@ values when the shape matters.
 --chains=N                   sampling chains (default 512, raised to 4*dim)
 --sampler=chees|ensemble     gradient-based (default) or gradient-free
 --warmup=N                   warmup iterations (default 800)
+--flow                       LinEph fit in a trained normalizing flow's
+                             coordinates, with the ensemble; see above
 --samples=N --max-samples=N --leapfrog=N --seed=N
 --gibbsgrid=on|off           TTV fits: move chains between timing modes with
                              an exact grid-Gibbs step (default on), see
