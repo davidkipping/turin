@@ -13,6 +13,8 @@ import time
 import numpy as np
 import requests
 
+from . import neacache
+
 TAP_URL = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
 TAP_TIMEOUT = 30  # seconds per request
 TAP_RETRY_DELAYS = (10, 30, 60, 120, 300)  # backoff between retries (~8.7 min total)
@@ -34,12 +36,17 @@ def _tap_get(query: str) -> requests.Response:
     startup. Retries cover server errors (5xx), timeouts, and connection
     drops; client errors (4xx) raise immediately.
     """
-    for attempt, delay in enumerate((*TAP_RETRY_DELAYS, None)):
+    # with a local snapshot (neacache) one short retry, then the snapshot
+    delays = (TAP_RETRY_DELAYS[0],) if neacache.has_snapshot() \
+        else TAP_RETRY_DELAYS
+    for attempt, delay in enumerate((*delays, None)):
         try:
             resp = requests.get(
                 TAP_URL, params={"query": query, "format": "csv"},
                 timeout=TAP_TIMEOUT)
             resp.raise_for_status()
+            neacache.maybe_refresh(
+                TAP_URL, log=lambda m: print(m, file=sys.stderr, flush=True))
             return resp
         except (requests.ConnectionError, requests.Timeout) as err:
             last_err = err
@@ -48,7 +55,13 @@ def _tap_get(query: str) -> requests.Response:
                 raise
             last_err = err
         if delay is None:
-            raise last_err
+            snap = neacache.answer(query)
+            if snap is None:
+                raise last_err
+            print(f"[ephemeris] Exoplanet Archive unavailable ({last_err}); "
+                  f"using the local snapshot of its {snap.table} table, "
+                  f"{snap.age_days:.1f} days old", file=sys.stderr, flush=True)
+            return snap
         print(f"[ephemeris] Exoplanet Archive unavailable ({last_err}); "
               f"retrying in {delay}s "
               f"(attempt {attempt + 2}/{len(TAP_RETRY_DELAYS) + 1})",

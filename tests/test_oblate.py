@@ -591,6 +591,40 @@ def test_releasing_the_graph_changes_when_not_what_is_computed():
         assert np.array_equal(a, b)
 
 
+def test_a_released_kernel_call_is_chunked_over_points_with_the_same_values(
+        monkeypatch):
+    """Under ``release_graph`` one kernel call is split along the point axis
+    (``RELEASE_CHUNK``) so a single big oblate float64 call cannot exceed
+    Metal's buffer limit; points are independent, so the values are bitwise
+    those of the unchunked call, and outside the context nothing is split."""
+    cen = dict(times_centered=np.linspace(-0.3, 0.3, 300)[None, :],
+               n_arr=np.zeros(1), d_arr=np.zeros(1), P_ref=9.0, tau0_ref=0.0)
+    col = lambda v: mx.array([[float(v)]], dtype=mx.float64)
+    calls = []
+    real = M.elome.flux_dev_from_tau
+    monkeypatch.setattr(M.elome, "flux_dev_from_tau",
+                        lambda x, *a, **k: calls.append(x.shape[1])
+                        or real(x, *a, **k))
+    with mx.stream(mx.cpu):
+        grid = M.build_grid(cen, np.zeros(1), dtype=mx.float64,
+                            exp_time=29.4 / 1440, mask=np.ones((1, 300)))
+        kw = dict(mid=mx.zeros((1, 1), dtype=mx.float64), k=col(0.1),
+                  b=col(0.5), T14=col(0.15), period=col(9.0),
+                  f=col(0.2), theta=col(0.5))
+        plain = [np.array(x) for x in M.generator_flux_devs(grid, **kw)]
+        assert calls == [300]
+        calls.clear()
+        monkeypatch.setattr(M, "RELEASE_CHUNK", 128)
+        with M.release_graph():
+            held = [np.array(x) for x in M.generator_flux_devs(grid, **kw)]
+        assert calls == [128, 128, 44]
+        calls.clear()
+        [np.array(x) for x in M.generator_flux_devs(grid, **kw)]
+        assert calls == [300]
+    for a, b in zip(plain, held):
+        assert np.array_equal(a, b)
+
+
 def test_an_oblate_target_is_capped_at_three_blocks_because_mlx_cannot_compile_more(data):
     """MLX's compiler raises ``IndexError: unordered_map::at: key not found``
     on the oblate value+gradient split into 4 or more epoch blocks (real

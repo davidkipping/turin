@@ -570,15 +570,36 @@ def _tau_kernel(grid, flat, *args, **kw):
             mx.eval(out)
         return out
 
+    def call_released(x, exp):
+        # a value-only path also bounds one call's own graph: past ~25,000
+        # points x 16 rows even a single oblate float64 kernel call exceeded
+        # the buffer limit (RELEASE_CHUNK's note)
+        n = x.shape[1]
+        if not _RELEASE[0] or n <= RELEASE_CHUNK:
+            return call(x, exp)
+        return mx.concatenate([call(x[:, a:a + RELEASE_CHUNK], exp)
+                               for a in range(0, n, RELEASE_CHUNK)], axis=1)
+
     if not grid.groups:
-        return call(flat, grid.exp_time)
+        return call_released(flat, grid.exp_time)
     return mx.concatenate(
-        [call(flat[:, a:b], exp) for exp, a, b in grid.groups], axis=1)
+        [call_released(flat[:, a:b], exp) for exp, a, b in grid.groups],
+        axis=1)
 
 
 #: depth of :func:`release_graph` contexts; non-zero makes every kernel call
 #: evaluate its result at once
 _RELEASE = [0]
+
+#: points per kernel call while :func:`release_graph` is active. Releasing
+#: between calls was not enough for one big call: a 16-row float64 oblate
+#: hybrid4 re-score of TOI-1670.01 (25,467 points; also TOI-282.01, 59,159,
+#: and TOI-275.01, 115,729) still raised "[metal::malloc] Resource limit
+#: (499000) exceeded" inside elome's root solver, while 2 and 4 rows (28 s,
+#: 64 s) ran. 4,096 and 1,024 points both passed at 16 rows in the same 230 s
+#: with the same values, so the chunk costs nothing measured. Points are
+#: independent, so the output is bitwise the unchunked one.
+RELEASE_CHUNK = 4096
 
 
 @contextlib.contextmanager
