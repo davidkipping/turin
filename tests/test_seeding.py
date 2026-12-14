@@ -305,3 +305,59 @@ def test_initial_model_vector_shapes_and_clipping():
     assert np.all(np.abs(v2[5:]) < 0.01)
     with pytest.raises(ValueError, match="dtau has shape"):
         seeding.initial_model_vector(ttv, EPH, dtau=np.zeros(n_ep + 1))
+
+
+@pytest.mark.parametrize("period,n_max", [(0.9, 813), (0.26, 4336), (100.0, 8)])
+def test_ephemeris_starts_never_reach_another_period(period, n_max):
+    """LinEph dP/dtau0 starts move every epoch's predicted time by at most
+    EPHEM_START_FRAC_T14 x T14 per sd, so a start cannot land on an alias
+    (KOI-4862.01: the old 0.25 sd in u reached dP = 0.048 d, the transit off
+    the data in nearly every epoch, 424 nats below the real fit). Never wider
+    than the old spread; Gaia and the shape columns are unchanged."""
+    eph = dict(period=period, epoch=130.0, duration=1.0, depth=300.0)
+    lay = params.lineph_layout(eph)
+    T = lay.transform()
+    v0 = seeding.initial_model_vector(lay, eph)
+    sd = seeding.map_start_sd(lay, transform=T, v0=v0, n_max=n_max)
+    assert np.all(sd <= seeding.MAP_START_SD)
+    assert sd[lay.index("k")] == seeding.MAP_START_SD
+    rng = np.random.default_rng(1)
+    u = T.from_model_np(v0[None, :]) + sd * rng.standard_normal((4000, lay.dim))
+    v = T.model_np(u)
+    shift = np.abs(v[:, lay.index("dtau0")]) + n_max * np.abs(v[:, lay.index("dP")])
+    T14 = v0[lay.index("T14")]
+    # two sd on each column: well inside half a period, of order T14
+    assert np.quantile(shift, 0.95) < 2.5 * T14
+    # without the ephemeris arguments: the old uniform spread
+    assert np.all(seeding.map_start_sd(lay) == seeding.MAP_START_SD)
+
+
+@pytest.mark.parametrize("period,n_max", [(0.26, 4336), (0.74, 1442), (100.0, 8)])
+def test_chain_ball_keeps_every_transit_on_the_data(period, n_max):
+    """anvil's 1e-3 ball moved KOI-4419.01's outer transits by ~8 T14 through
+    dP alone; chain_ball caps dP and dtau0 at CHAIN_BALL_FRAC_T14 x T14 per
+    sd, never wider than the ball, other columns anvil's ball exactly."""
+    eph = dict(period=period, epoch=130.0, duration=1.0, depth=300.0)
+    lay = params.lineph_layout(eph)
+    T = lay.transform()
+    v0 = seeding.initial_model_vector(lay, eph)
+    u_best = T.from_model_np(v0[None, :])[0]
+
+    class Res:                                   # what chain_ball reads
+        def ball(self, n, spread=1e-3, seed=0):
+            r = np.random.default_rng(seed)
+            return mx.array((u_best + spread * r.standard_normal(
+                (n, u_best.size))).astype(np.float32))
+
+    u = np.asarray(seeding.chain_ball(Res(), 4000, layout=lay, transform=T,
+                                      n_max=n_max, seed=3), dtype=np.float64)
+    ref = np.asarray(Res().ball(4000, seed=3), dtype=np.float64)
+    v = T.model_np(u)
+    shift = (np.abs(v[:, lay.index("dtau0")] - v0[lay.index("dtau0")])
+             + n_max * np.abs(v[:, lay.index("dP")] - v0[lay.index("dP")]))
+    assert np.quantile(shift, 0.95) < 0.05 * v0[lay.index("T14")]
+    k = lay.index("k")
+    np.testing.assert_array_equal(u[:, k], ref[:, k])
+    for name in ("dP", "dtau0"):
+        i = lay.index(name)
+        assert np.std(u[:, i]) <= np.std(ref[:, i]) * 1.0001

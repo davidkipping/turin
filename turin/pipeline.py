@@ -1005,7 +1005,9 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
         rng = np.random.default_rng(args.seed)
         log("  finding the MAP from 128 starts (anvil.optimize)...")
         u_starts = (transform.from_model_np(v0)[None, :]
-                    + _seeding.map_start_sd(layout)
+                    + _seeding.map_start_sd(
+                        layout, transform=transform, v0=v0,
+                        n_max=np.abs(centering["n_arr"]).max())
                     * rng.standard_normal((128, layout.dim)))
         map_res = _seeding.find_map(target_obj, u_starts, seed=args.seed)
         n_conv = int(np.sum(map_res.status == "converged"))
@@ -1023,7 +1025,10 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
                 layout, centering, epoch_data, orders, map_res.u,
                 transform, build_kwargs=build_kw, n_chains=cfg.n_chains,
                 seed=args.seed, log=log)
-        u0 = map_res.ball(cfg.n_chains, seed=args.seed + 1)
+        u0 = _seeding.chain_ball(map_res, cfg.n_chains, layout=layout,
+                                 transform=transform,
+                                 n_max=np.abs(centering["n_arr"]).max(),
+                                 seed=args.seed + 1)
         if layout.oblate:
             # chains centred off f = 0 (f = fc^2 + fs^2 is stationary there)
             # and spread over the Laplace approximation once the final
@@ -1086,7 +1091,11 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
             use_flow, flow_refused, sampler = False, True, args.sampler
             cfg = sampler_config(sampler)
             if fresh_start and u0.shape[0] != cfg.n_chains:
-                u0 = map_res.ball(cfg.n_chains, seed=args.seed + 1)
+                u0 = _seeding.chain_ball(
+                    map_res, cfg.n_chains, layout=layout,
+                    transform=transform,
+                    n_max=np.abs(centering["n_arr"]).max(),
+                    seed=args.seed + 1)
         else:
             sample_target = flow.wrap(target_obj)
             if fresh_start:

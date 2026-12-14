@@ -362,12 +362,89 @@ GAIA_START_SD_DP = 1e-4
 GAIA_START_SD_DTAU0 = 0.02
 
 
-def map_start_sd(layout):
+#: A Kepler/TESS LinEph fit's dP and dtau0 starts move the predicted transit
+#: of every epoch by at most this fraction of T14 (one sd), so no start is
+#: placed on another period's alias. 0.25 sd in u moves dP by ~0.0125 d, which
+#: at P = 0.9 d and epochs to +-800 put the outer transits dozens of periods
+#: away: on KOI-4862.01 no start reached the true basin (~T14/800 = 3e-5 d
+#: wide in dP) and the search ended at dP = 0.048 d with the transit outside
+#: the data in nearly every epoch, 424 nats below the real fit (-65.8 vs
+#: 358.1; held starts find it). There elome's float32 kernel (transit near
+#: tau = 0 only) and float64 path (periodic in tau) disagree by ~400 nats,
+#: which is what the precision check caught (0.1.111).
+EPHEM_START_FRAC_T14 = 0.25
+
+
+def map_start_sd(layout, *, transform=None, v0=None, n_max=None):
     """Per-column spread of the MAP search's starts, ``(dim,)``, in
-    unconstrained units: :data:`MAP_START_SD`, except a Gaia layout's dP and
-    dtau0 (:data:`GAIA_START_SD_DP`, :data:`GAIA_START_SD_DTAU0`)."""
+    unconstrained units: :data:`MAP_START_SD`, except dP and dtau0.
+
+    A Gaia layout's dP and dtau0 take :data:`GAIA_START_SD_DP`,
+    :data:`GAIA_START_SD_DTAU0`. Any other layout with dP and dtau0, given
+    ``transform``, the start point ``v0`` (model space) and ``n_max``, the
+    largest ``|epoch number|``, takes the spread that moves each epoch's
+    predicted time by :data:`EPHEM_START_FRAC_T14` x T14 at most (dP: that
+    over ``n_max``), converted to u at ``v0`` and never wider than
+    :data:`MAP_START_SD`. Without those arguments the old uniform spread."""
     sd = np.full(layout.dim, MAP_START_SD)
+    names = getattr(layout, "names", ())
     if getattr(layout, "bands", ()):
         sd[layout.index("dP")] = GAIA_START_SD_DP
         sd[layout.index("dtau0")] = GAIA_START_SD_DTAU0
+    elif ("dP" in names and "dtau0" in names and transform is not None
+          and v0 is not None and n_max is not None):
+        for i, s in _ephem_sd_u(layout, transform, v0, n_max,
+                                EPHEM_START_FRAC_T14).items():
+            sd[i] = min(MAP_START_SD, s)
     return sd
+
+
+def _ephem_sd_u(layout, transform, v0, n_max, frac):
+    """``{column: sd in u}`` for dP and dtau0 such that one sd moves every
+    epoch's predicted time by ``frac`` x T14 (dP: that over ``n_max``),
+    converted to u at the model-space point ``v0``."""
+    v0 = np.asarray(v0, dtype=np.float64)
+    T14 = float(v0[layout.index("T14")])
+    want = {"dP": frac * T14 / max(float(n_max), 1.0), "dtau0": frac * T14}
+    u0 = transform.from_model_np(v0[None, :])[0]
+    out = {}
+    for name, dv in want.items():
+        i = layout.index(name)
+        v1 = v0.copy()
+        v1[i] += 1e-3 * dv
+        du_dv = (transform.from_model_np(v1[None, :])[0][i] - u0[i]) \
+            / (1e-3 * dv)
+        out[i] = abs(du_dv) * dv
+    return out
+
+
+#: anvil's chain-start ball (``OptimizeResult.ball``) is 1e-3 in u on every
+#: column. In dP that is ~5e-5 d, which over thousands of epochs moves the
+#: outer transits by several durations: KOI-4419.01 (P 0.26 d, epochs to
+#: +-4336) 8 T14, KOI-4441.01 4 T14, KOI-952.05 2.6 T14. Those starts sat off
+#: the transit, the precision probe (the first 32 starts) saw float32 errors
+#: to 11-97 nats, and on KOI-952.05 chains stayed in separate ephemeris
+#: modes (R-hat 2.6 on dtau0 at the cap, 0.1.111). The ball's dP and dtau0
+#: spread is therefore capped so one sd moves each transit by this fraction
+#: of T14.
+CHAIN_BALL_FRAC_T14 = 0.01
+CHAIN_BALL_SD = 1e-3
+
+
+def chain_ball(res, n_chains, *, layout, transform, n_max, seed=0):
+    """``res.ball(n_chains)`` with dP and dtau0 narrowed so no chain starts
+    off the transit (:data:`CHAIN_BALL_FRAC_T14`); other columns, and any
+    layout without a linear ephemeris (Gaia, TTV), are anvil's ball."""
+    u = np.asarray(res.ball(n_chains, spread=CHAIN_BALL_SD, seed=seed),
+                   dtype=np.float64)
+    names = getattr(layout, "names", ())
+    if (getattr(layout, "bands", ()) or "dP" not in names
+            or "dtau0" not in names):
+        return mx.array(u.astype(np.float32))
+    c = np.asarray(res.ball(1, spread=0.0), dtype=np.float64)[0]
+    v0 = transform.model_np(c[None, :])[0]
+    for i, s in _ephem_sd_u(layout, transform, v0, n_max,
+                            CHAIN_BALL_FRAC_T14).items():
+        if s < CHAIN_BALL_SD:
+            u[:, i] = c[i] + (u[:, i] - c[i]) * (s / CHAIN_BALL_SD)
+    return mx.array(u.astype(np.float32))

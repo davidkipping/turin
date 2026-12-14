@@ -1399,6 +1399,25 @@ oblate), which anvil's own benchmark shows ending every start short.
   and 5-8 short on 2650.01 (below `--TTVsnr` anyway); half held, half ball
   dominated neither. Under a nat at the MAP does not matter for starting
   chains, so no change.
+- **Except LinEph's dP and dtau0, on short periods (0.1.111).** 0.25 sd in
+  u is ~0.0125 d in dP, and over thousands of epochs that puts the outer
+  transits on another alias of the period. KOI-4862.01 (P 0.9 d, epochs to
+  +-813): no start reached the true basin, MAP -65.8 against 358.1 (dP
+  0.048 d, transit off the data in nearly every epoch). The MAP starts'
+  dP and dtau0 spread is now what moves every transit by 0.25 T14 per sd
+  (`seeding.EPHEM_START_FRAC_T14`, capped at the old 0.25). **The chains'
+  ball had the same fault**: anvil's `OptimizeResult.ball` is 1e-3 in u on
+  every column, ~5e-5 d in dP, 8 T14 at KOI-4419.01's outer epochs (P 0.26
+  d, +-4336). `seeding.chain_ball` narrows those two columns to 0.01 T14
+  per sd (`CHAIN_BALL_FRAC_T14`), other columns anvil's ball exactly.
+  Symptom of both: the precision check refuses to sample, because at such
+  states elome's float32 kernel (transit drawn near tau = 0 only) and its
+  float64 path (periodic in tau) disagree by tens to hundreds of nats --
+  equal within P/2, measured at tau = +-1P, +-2P. That elome inconsistency
+  is a finding, not a brief. Before/after (Kepler batch, `--flow`):
+  KOI-4862.01, 4419.01, 4441.01 precision-refused -> converged (median
+  fp32 error 0.0008-0.0033); KOI-952.05's earlier ChEES run (flow refused)
+  ended at R-hat 2.6 with chains in separate dtau0 modes.
 
 ### Maximum likelihood (`--mle`, `mle.py`, 0.1.72-0.1.74; TTV 0.1.82)
 
