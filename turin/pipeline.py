@@ -141,6 +141,23 @@ def _use_flow(mode, args):
     return bool(getattr(args, "flow", False)) and mode == "lineph"
 
 
+def _use_fathom(mode, args, state=None):
+    """Whether this fit samples in fathom coordinates: LinEph only. An
+    explicit ``--fathom``/``--nofathom`` decides; the default (``None``)
+    follows a resumed lineage (``state``), so a fit started before fathom
+    was the default carries on as it began, and is otherwise on wherever
+    :func:`turin.cli.fathom_auto` allows."""
+    if mode != "lineph":
+        return False
+    chosen = getattr(args, "fathom", None)
+    if chosen is not None:
+        return bool(chosen)
+    if state is not None:
+        return bool(getattr(state, "fathom", False))
+    from .cli import fathom_auto
+    return fathom_auto(args)
+
+
 def _flow_for_fit(target_obj, path, prior_state, args, log):
     """The flow this fit samples in, or None if it should fall back.
 
@@ -177,7 +194,7 @@ def _flow_for_fit(target_obj, path, prior_state, args, log):
         log(f"  flow: importance efficiency {eff:.4f} < "
             f"{FLOW_MIN_EFFICIENCY:g}: the flow does not fit this posterior "
             "(every such flow measured failed to converge), so this fit "
-            f"uses the default sampler ({args.sampler}) instead")
+            f"uses {'the ensemble (--fathom)' if getattr(args, 'fathom', None) else f'the default sampler ({args.sampler})'} instead")
         return None
     flow.save(path)
     log(f"    wrote {os.path.basename(path)}")
@@ -187,15 +204,16 @@ def _flow_for_fit(target_obj, path, prior_state, args, log):
 def run(args, log=print):
     """Run every requested fit for one target. Returns a process exit code."""
     _caps.require_anvil()        # before anything touches the disk
-    from .cli import (collapsed_ld_problem, flow_problem, gaia_problem,
-                      is_gaia_target, law_problem, mle_problem,
+    from .cli import (collapsed_ld_problem, fathom_problem, flow_problem,
+                      gaia_problem, is_gaia_target, law_problem, mle_problem,
                       oblate_problem, resolve_ld)
 
     resolve_ld(args)
     _caps.require_elome_for_law(args.law)
+    _caps.require_elome_for_fathom(getattr(args, "fathom", None) is True)
     problem = (gaia_problem(args) or mle_problem(args) or oblate_problem(args)
                or law_problem(args) or collapsed_ld_problem(args)
-               or flow_problem(args))
+               or flow_problem(args) or fathom_problem(args))
     if problem:
         raise SystemExit(f"turin: {problem}")
     _outputs.set_run_status("")
@@ -334,7 +352,7 @@ def replot(args, prepared, outdir, *, log=print):
                 f"{getattr(state, 'model_rev', 1)}); refit it rather than "
                 "replot")
             continue
-        layout, _ = _mode_layout(mode, args, prepared, centering, ed)
+        layout, _ = _mode_layout(mode, args, prepared, centering, ed, state)
         target_fn, transform, lp, _ = _likelihood.build_target(
             layout, centering, ed, orders, profile_mode=state.profile_mode,
             ld_mode=layout.ld, num_resample=prepared.num_resample,
@@ -420,7 +438,7 @@ def _report_outcome(target, outcome, log):
     return EXIT_UNCONVERGED if unconverged else 0
 
 
-def _mode_layout(mode, args, prepared, centering, epoch_data):
+def _mode_layout(mode, args, prepared, centering, epoch_data, state=None):
     """The parameter layout a fit mode samples, and (TTV) its timing half-width."""
     if mode == "ttv":
         if args.ttv_max_days:
@@ -444,7 +462,8 @@ def _mode_layout(mode, args, prepared, centering, epoch_data):
                                  ld=getattr(args, "ld", "sampled"),
                                  law=getattr(args, "law", "quadratic"),
                                  oblate=getattr(args, "oblate", False),
-                                 rhostar=_rhostar(args)), None
+                                 rhostar=_rhostar(args),
+                                 fathom=_use_fathom(mode, args, state)), None
 
 
 def transit_snrs(prepared, centering, shape, *, b_prior="transiting",
@@ -811,12 +830,18 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
         prior_state is not None
         and getattr(prior_state, "flow_refused", False))
     flow_refused = _use_flow(mode, args) and not use_flow
-    sampler = "ensemble" if use_flow else args.sampler
+    # --fathom: elome's coordinates are for ensemble samplers (the map is
+    # only once differentiable at b = 1 - k), so never ChEES
+    fathom = _use_fathom(mode, args, prior_state)
+    _caps.require_elome_for_fathom(fathom)
+    plain_sampler = "ensemble" if fathom else args.sampler
+    sampler = "ensemble" if use_flow else plain_sampler
     if prior_state is not None:
         prior_state.check_model_rev(log=log)
         prior_state.check(
             b_prior=args.b_prior, geometry=args.geometry,
             sampler=sampler, ttv_max=args.ttv_max_days, flow=use_flow,
+            fathom=fathom,
             # "auto" is a request to measure, not a model choice, so it can
             # never conflict with what a previous run resolved to
             profile_mode=(None if args.profile_mode == "auto"
@@ -842,7 +867,7 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
         log(f"  resuming from {prior_state.n_samples_done} draws/chain")
 
     layout, tau_half = _mode_layout(mode, args, prepared, centering,
-                                    epoch_data)
+                                    epoch_data, prior_state)
 
     build_kw = dict(num_resample=prepared.num_resample,
                     exposure_time=prepared.exposure_time,
@@ -927,6 +952,10 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
                    else " (chord geometry has no kernel path)"))
     if pl_choice is not None:
         log(pl_choice.describe())
+    if layout.fathom:
+        from . import fathom as _fathom
+
+        log(_fathom.describe(layout))
 
     # ---- initialization
     shape0 = dict(lineph_ml) if (mode == "ttv" and lineph_ml) else None
@@ -976,13 +1005,14 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
     v0 = _seeding.initial_model_vector(layout, prepared.eph, shape=shape0,
                                        dtau=seeds)
     def sampler_config(sampler):
-        # in a flow the ensemble runs --chains walkers (512 by default: the
-        # setting measured, and the default fit's chain count)
+        # in a flow, and under --fathom, the ensemble runs --chains walkers
+        # (512 by default: the setting measured, the default fit's chain
+        # count, and elome's fathom benchmark's), not its own default 128
         return _sampling.SamplerConfig(
             sampler=sampler, n_chains=args.chains, n_warmup=args.warmup,
             n_samples=args.samples, max_samples=args.max_samples,
             max_leapfrog=args.max_leapfrog, seed=args.seed,
-            **({"n_walkers": args.chains} if use_flow else {})
+            **({"n_walkers": args.chains} if (use_flow or fathom) else {})
         ).for_mode(layout.dim)
 
     cfg = sampler_config(sampler)
@@ -1088,7 +1118,7 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
                                               "npz"),
             prior_state, args, log)
         if flow is None:
-            use_flow, flow_refused, sampler = False, True, args.sampler
+            use_flow, flow_refused, sampler = False, True, plain_sampler
             cfg = sampler_config(sampler)
             if fresh_start and u0.shape[0] != cfg.n_chains:
                 u0 = _seeding.chain_ball(
@@ -1162,9 +1192,20 @@ def _fit_mode(mode, args, prepared, cv, outdir, *, log, outcome,
 
     results, verdict, total = _sampling.run_rounds(
         sample_target, list(layout.names), u0, cfg, log=log, on_round=on_round,
-        resume_state=resume_for_anvil, move=move)
+        resume_state=resume_for_anvil, move=move,
+        # fathom columns are not monotone maps of k, beta, T14 one by one, so
+        # convergence is judged on the model-space values themselves
+        diagnose_map=transform.to_model if layout.fathom else None)
 
-    cert = _sampling.certify(target_obj, results, list(layout.names), log=log)
+    # certify reads the draws in u, where --fathom's columns are fathom
+    # coordinates: label them so
+    u_names = list(layout.names)
+    if layout.fathom:
+        from . import fathom as _fathom
+
+        for n, f in zip(_fathom.REPLACES, _fathom.NAMES):
+            u_names[layout.index(n)] = f
+    cert = _sampling.certify(target_obj, results, u_names, log=log)
     if cert is not None:
         state_holder["certify"] = str(cert)
 
@@ -1605,6 +1646,7 @@ def _export_all(mode, args, prepared, epoch_data, centering, orders, layout,
         b_prior=layout.b_prior, profile_mode=pl_mode,
         geometry=args.geometry, sampler=cfg.sampler,
         flow=bool(state_holder.get("flow", False)),
+        fathom=bool(layout.fathom),
         flow_refused=bool(state_holder.get("flow_refused", False)),
         model_rev=_MODEL_REV, gibbsgrid=_gibbsgrid(mode, args),
         ld=layout.ld, law=layout.law, oblate=layout.oblate,

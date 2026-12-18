@@ -260,11 +260,18 @@ def _ess_floor(name):
     return ESS_MIN_TAU if name.startswith("dtau_") else ESS_MIN
 
 
-def assess(results, names, *, settle_tol=0.05):
-    """Convergence and health verdict for a completed round."""
+def assess(results, names, *, settle_tol=0.05, diagnose_map=None):
+    """Convergence and health verdict for a completed round.
+
+    ``diagnose_map``, if given, maps u-space draws ``(n, dim)`` to the
+    values R-hat and ESS are judged on (``--fathom``: turin's model space,
+    because a fathom column is not a monotone function of one parameter,
+    and rank-normalised R-hat is invariant only to those)."""
     import anvil
 
     chain = results.get_chain()
+    if diagnose_map is not None:
+        chain = _map_chain(chain, diagnose_map)
     # anvil >= 0.3 accumulates the autocovariance in chunks and ranks one
     # parameter at a time, so a small budget bounds the MLX peak whatever
     # the dimension: measured at the draw cap, 256 MiB gives 0.55 GB and is
@@ -401,8 +408,20 @@ class Continuation:
         return self._last.save_state(path)
 
 
+def _map_chain(chain, fn, rows=1 << 18):
+    """``fn`` over every draw of a ``(n_draws, n_chains, dim)`` chain, in
+    float32 on the GPU, in chunks of ``rows`` draws x chains."""
+    chain = np.asarray(chain)
+    flat = chain.reshape(-1, chain.shape[-1])
+    out = np.empty(flat.shape, dtype=np.float32)
+    for i in range(0, flat.shape[0], rows):
+        part = fn(mx.array(flat[i:i + rows].astype(np.float32)))
+        out[i:i + rows] = np.asarray(part, dtype=np.float32)
+    return out.reshape(chain.shape)
+
+
 def run_rounds(target, names, u0, cfg, *, log=print, on_round=None,
-               resume_state=None, move=None):
+               resume_state=None, move=None, diagnose_map=None):
     """Sample, assess, and extend until converged or out of budget.
 
     ``on_round(results, verdict, round_index)`` is called after every round, so
@@ -498,7 +517,7 @@ def run_rounds(target, names, u0, cfg, *, log=print, on_round=None,
                     else results)
         if len(round_segs) > 1:
             _round_accounting(reported, round_segs)
-        verdict = assess(reported, names)
+        verdict = assess(reported, names, diagnose_map=diagnose_map)
         log(f"  round {rnd} took {el:.1f}s "
             f"({n_samples * cfg.n_chains / max(el, 1e-9):.0f} draws/s)"
             + (f"; pooled {verdict.n_draws} draws/chain over "

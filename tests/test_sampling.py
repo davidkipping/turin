@@ -121,8 +121,8 @@ def test_capability_summary_does_not_claim_the_tau_kernel_is_unused():
 
 
 @pytest.mark.parametrize("version,ok", [
-    ("0.14.0", True), ("0.14.0.dev2", True), ("0.14.1", True), ("0.15", True),
-    ("1.0", True), ("0.13.9", False), ("0.13.2", False), ("0.9.0", False),
+    ("0.15.0", True), ("0.15.0.dev2", True), ("0.16.0", True), ("0.16", True),
+    ("1.0", True), ("0.14.1", False), ("0.13.9", False), ("0.13.2", False), ("0.9.0", False),
     ("unknown", False)])
 def test_anvil_version_gate(version, ok):
     assert capabilities.anvil_ok(version) is ok
@@ -155,7 +155,7 @@ def test_require_anvil_names_the_upgrade_command(monkeypatch):
     monkeypatch.setattr(anvil, "__version__", "0.2.0")
     with pytest.raises(SystemExit, match="pip install -U"):
         capabilities.require_anvil()
-    assert "NO   anvil >= 0.14.0" in capabilities.detect().summary()
+    assert "NO   anvil >= 0.15.0" in capabilities.detect().summary()
 
 
 def test_assess_matches_a_per_parameter_diagnose_reference():

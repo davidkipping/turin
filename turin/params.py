@@ -115,6 +115,10 @@ class ParamLayout:
     #: own limb darkening ``<q>_<band>`` and error scale ``lns_<band>``;
     #: empty for Kepler and TESS.
     bands: tuple = ()
+    #: ``--fathom`` (LinEph, sampled limb darkening): the sampler's u holds
+    #: elome's fathom coordinates in k's, beta's and T14's columns
+    #: (:class:`turin.fathom.FathomTransform`); model space is unchanged
+    fathom: bool = False
 
     @property
     def ld_names(self) -> tuple:
@@ -154,6 +158,11 @@ class ParamLayout:
         """anvil ``Transform`` for this layout."""
         import anvil
 
+        if self.fathom:
+            from .fathom import FathomTransform
+
+            return FathomTransform(self.specs(), law=self.law,
+                                   b_prior=self.b_prior, P_ref=self.P_ref)
         return anvil.Transform(self.specs())
 
 
@@ -177,7 +186,7 @@ def _shape_bounds(eph, k_min=0.0, k_max=1.0, T14_max=None, law="quadratic",
 
 
 def lineph_layout(eph, b_prior="transiting", T14_max=None, ld="sampled",
-                  law="quadratic", oblate=False, rhostar=()):
+                  law="quadratic", oblate=False, rhostar=(), fathom=False):
     """Parameter layout for the linear-ephemeris fit.
 
     ``ld="collapsed"`` drops the limb-darkening coordinates from the sampled
@@ -195,6 +204,9 @@ def lineph_layout(eph, b_prior="transiting", T14_max=None, ld="sampled",
         raise ValueError(f"--ld=collapsed is not implemented for {law}")
     if oblate and law != "hybrid4":
         raise ValueError(f"an oblate planet takes --law=hybrid4, not {law}")
+    if fathom and (oblate or ld != "sampled" or b_prior == "box"):
+        raise ValueError("fathom coordinates need a round planet, sampled "
+                         "limb darkening and --bprior=transiting|nongrazing")
     rows = [("dP", -DP_HALF, DP_HALF), ("dtau0", -DTAU0_HALF, DTAU0_HALF)]
     rows += list(_shape_bounds(eph, T14_max=T14_max, law=law, oblate=oblate))
     if ld == "collapsed":
@@ -209,7 +221,8 @@ def lineph_layout(eph, b_prior="transiting", T14_max=None, ld="sampled",
                        report_offset=off, b_prior=b_prior,
                        P_ref=float(eph["period"]),
                        tau0_ref=float(eph["epoch"]), ld=ld, law=law,
-                       oblate=bool(oblate), rhostar=_rhostar(rhostar))
+                       oblate=bool(oblate), rhostar=_rhostar(rhostar),
+                       fathom=bool(fathom))
 
 
 def ttv_layout(eph, centering, tau_half, b_prior="transiting", T14_max=None,

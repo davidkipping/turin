@@ -134,7 +134,10 @@ by 0.7.1 already. **`MIN_ANVIL` is 0.9.0 since turin 0.1.71**, for
 `anvil.optimize` (see "The MAP search" below). **`MIN_ANVIL` is 0.14.0
 since turin 0.1.110**, for `--flow` (`anvil.flow`, with 0.13.1's resume tag,
 0.13.3's training-set fixes and 0.14.0's `Flow.save` keeping report and
-pool); developed and tested on 0.14.1. **turin must always run
+pool); developed and tested on 0.14.1. **`MIN_ANVIL` is 0.15.0 since
+turin 0.1.112**, whose ensemble default moves are stretch + DE half each
+(stretch alone before), which the default fathom LinEph fit uses;
+developed and tested on 0.16.0. **turin must always run
 against the packages as currently published on GitHub.** When turin starts relying on a new
 upstream feature, raise `MIN_ANVIL` in the same change; do not add
 detection plus a fallback.
@@ -165,6 +168,7 @@ turin/
   gaialik.py      Gaia: G/BP/RP jointly, one profiled baseline per band, per-band LD and error scale
   params.py       LinEph/TTV parameter specs, b-k prior modes, derived quantities
   seeding.py      template-sweep tau seeds; MAP and chain starts via anvil.optimize
+  fathom.py       --fathom: FathomTransform, u in elome's fathom coordinates, model space turin's
   mle.py          --mle: maximum likelihood (LinEph round/oblate, then TTV), LD profiled, best fit only
   sampling.py     anvil driver, convergence loop, diagnostics, trapped-chain checks
                   (--flow: pipeline wraps the LinEph target in an anvil flow first)
@@ -1155,6 +1159,80 @@ reloads the saved flow and refuses if it is gone.
   0.030/0.040 TTV), so a tail difference of that size is not a flow fault.
 - Tests stand a 100-step fit to a ball at the MAP in for `train`
   (`test_pipeline.quick_flow`): exact for any flow, seconds instead of SMC.
+
+### Fathom coordinates (LinEph only; the default since 0.1.112)
+
+Built on the user's request (2026-12-18) from elome 0.28.0's `elome.fathom`
+(`log_depth`, `zeta`, `log_t14` for a round planet on a circular orbit).
+**Model space is unchanged**: `params.ParamLayout.fathom` makes
+`layout.transform()` a `fathom.FathomTransform`, an `anvil.Transform`
+subclass built from the layout's own `ParamSpec`s whose u holds the fathom
+coordinates in k's, beta's and T14's columns. So everything that goes
+through the layout (`build_target`, the MAP search, the `--PL` probe,
+`certify`, the flow's SMC) shares one u-space, and every product, the
+float64 reporting and the prior normaliser are the default fit's.
+
+- **The default** (the user's call, 2026-12-18). `Args.fathom` is
+  tri-state: `True` (`--fathom`, insisted on, refused where it cannot run),
+  `False` (`--nofathom`), `None` (default). `pipeline._use_fathom(mode,
+  args, state)` resolves `None` to the resumed lineage's own
+  `state.fathom` (the user chose auto-resume over a guard refusal, so
+  pre-0.1.112 lineages extend with ChEES), else to `cli.fathom_auto`: on
+  wherever `fathom_problem` would pass, off under `--flow` or an explicit
+  `--sampler=chees` (`Args.sampler_given`). The resume guard sees the
+  resolved value, so only an explicit flag can conflict. The pipeline tests'
+  `_args` pins `fathom=False` (they test ChEES); the default has its own.
+  pyproject pins elome >= 0.28.1. The KOI measurements below used anvil
+  0.14.1's stretch-only ensemble; the stretch + DE default (anvil 0.15.0)
+  is not re-measured on them.
+- **Jacobian.** elome returns `log|det d(r, b, ln rho*)/d(fathom)|`; in its
+  map `r, b` depend only on `log_depth, zeta` (and q), so turin's is elome's
+  `- ln|d ln rho*/d ln T14| + ln T14 - ln bound(k)`, with
+  `ln|d ln rho*/d ln T14| = ln(3 th cot th) + ln(1 - b^2/a^2)` from elome's
+  `a` (the `(1+k)^2 - b^2` form cost 0.05 nats in float32 at
+  `1 + k - b = 4e-4`). dP and q pass through (block triangular). Checked:
+  full-matrix FD of the u -> model map (2e-5), prior-only ensemble
+  reproduces turin's prior (the test fails if `ln T14` or `-ln bound` is
+  dropped).
+- **Boxes as a mask**, -inf outside; validity found in a first pass
+  (stop_gradient) and invalid rows evaluated at a stand-in point (`_SAFE`),
+  because elome's float32 internals return NaN gradients there. Inputs are
+  clamped (`_CLAMP`): elome's own float32 gradient is NaN from zeta ~ 18
+  and below T14 ~ 1e-10 d even at valid points. A grid far past the boxes
+  has no NaN gradient (pinned).
+- **R-hat on model space.** A fathom column is not a monotone function of
+  one parameter, so `run_rounds(diagnose_map=transform.to_model)` maps the
+  chain (float32, GPU, chunked) before `anvil.diagnose`; `certify` labels
+  the u columns by their fathom names.
+- **Ensemble only** (elome: the map is once-differentiable at b = 1 - k
+  and k's box is a curved wall, both bad for HMC): the LinEph sampler is
+  the ensemble whatever `--sampler` says, and a refused flow falls back to
+  the ensemble. TTV unchanged. `fathom` is in `GUARDS` (after `flow`).
+- **Refused** (`cli.fathom_problem`, CLI and pipeline): TTV-only modes,
+  `--mle`, Gaia, `--oblate`, `--ld=collapsed` (the depth coordinate needs
+  the q), `--bprior=box` (b to 2), `--geometry=chord`.
+- **Gate** `capabilities.MIN_ELOME_FATHOM` (0.28.1), checked on the
+  resolved choice; the pyproject pin is 0.28.1 too, since the default uses
+  it. elome 0.22.1 -> 0.28.1 A/B on KOI-518.02 (5
+  configurations, 64 vectors): float32 values and gradients bitwise,
+  float64 at 1e-16.
+- **Walkers: `--chains`** (512), as for `--flow`, not the ensemble's 128:
+  at 128 KOI-1515.02 and 2842.01 stopped at R-hat 1.014-1.015; at 512
+  1515.02 converged with 6.7x the ESS for 1.7x the time.
+- **Measured** (elome 0.28.1, one seed each, 512 walkers), against the
+  earlier fits of the same data: KOI-952.05 (flow refused at 0.021, ChEES
+  9,839 s) converged in 772 s; KOI-1515.02, 1141.01, 2090.01 (flow fits
+  stopped at R-hat 1.012-1.021) converged in 261-413 s against 476-1,100
+  s; KOI-2842.01 (7.6% grazing) R-hat 1.0131, as its flow fit's 1.0124.
+  Medians within 0.009 sd, 16-84% widths 0.976-1.021. The flow runs' k sd
+  was 1.4-3.3x wider through a far tail beyond the 99.9th percentile
+  (flagged chains); fathom runs reach k ~ 1 with similar grazing shares
+  (1.06 vs 1.38%, 0.74 vs 0.91%), so it is the known soft far tail, not
+  settled either way. KOI-518.02 smoke: every parameter within 0.005 sd
+  of the 0.1.57 default fit.
+- **`--fathom --flow` is wasteful**, as elome's docs say: on KOI-952.05
+  the flow in fathom coordinates trained worse (efficiency 0.0001 vs
+  0.021), was refused, and the fit fell back to the same ensemble.
 
 ### Gaia epoch photometry (0.1.101-0.1.108)
 

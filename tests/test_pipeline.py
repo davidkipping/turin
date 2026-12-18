@@ -92,8 +92,11 @@ FINISHED = (0, pipeline.EXIT_UNCONVERGED)
 
 
 def _args(tmp_path, **over):
+    # fathom=False: these tests exercise ChEES in k, beta, T14 (--nofathom);
+    # the default (fathom=None, on) has its own tests below
     base = dict(target="KOI-1.01", modes=("lineph",), chains=32, warmup=60,
-                samples=40, max_samples=40, outdir=str(tmp_path), seed=0)
+                samples=40, max_samples=40, outdir=str(tmp_path), seed=0,
+                fathom=False)
     a = cli.parse_args(["--KOI-1.01"])
     for key, value in {**base, **over}.items():
         setattr(a, key, value)
@@ -1177,3 +1180,152 @@ def test_flow_refusals_reach_the_pipeline(tmp_path, fake_target, over,
     with pytest.raises(SystemExit, match=pattern):
         pipeline.run(_args(tmp_path, flow=True, **over), log=lambda m: None)
     assert not any(tmp_path.iterdir())
+
+
+# -- --fathom (LinEph in elome's fathom coordinates) ----------------------
+
+@pytest.fixture
+def quick_ensemble(monkeypatch):
+    from turin import sampling
+
+    original = sampling.SamplerConfig.for_mode
+
+    def for_mode(self, dim):
+        self.ensemble_warmup, self.ensemble_samples = 20, 40
+        return original(self, dim)
+
+    monkeypatch.setattr(sampling.SamplerConfig, "for_mode", for_mode)
+
+
+def test_fathom_lineph_end_to_end_and_ttv_keeps_its_sampler(
+        tmp_path, fake_target, quick_ensemble):
+    """--fathom: the LinEph fit samples fathom coordinates with the ensemble
+    and writes the usual products in turin's units (k near the truth);
+    R-hat is judged on k, beta, T14; the TTV fit runs ChEES as without it."""
+    pytest.importorskip("elome.fathom")
+    out = str(tmp_path)
+    logs = []
+    assert pipeline.run(_args(tmp_path, fathom=True, modes=("lineph", "ttv")),
+                        log=logs.append) in FINISHED
+    text = "\n".join(logs)
+    assert "coordinates: fathom" in text
+    lin = outputs.load_resume(out, "KOI-1.01", "lineph")
+    assert lin.fathom and lin.sampler == "ensemble"
+    ttv = outputs.load_resume(out, "KOI-1.01", "ttv")
+    assert not ttv.fathom and ttv.sampler == "chees"
+    rows = _summary_rows(os.path.join(out, "KOI-1.01_lineph_summary.csv"))
+    assert abs(float(rows["k"]["Median"]) - K_TRUE) < 0.03
+    assert 0.0 < float(rows["beta"]["Median"]) < 1.0
+    # the verdict's R-hat is the model-space k's, not log_depth's
+    assert np.isfinite(float(rows["k"]["R-hat"]))
+
+
+def test_fathom_is_a_resume_guard(tmp_path, fake_target, quick_ensemble):
+    pytest.importorskip("elome.fathom")
+    assert pipeline.run(_args(tmp_path, fathom=True), log=lambda m: None) \
+        in FINISHED
+    with pytest.raises(SystemExit, match="fathom=True"):
+        pipeline.run(_args(tmp_path, extend1=True), log=lambda m: None)
+    assert pipeline.run(_args(tmp_path, fathom=True, extend1=True),
+                        log=lambda m: None) in FINISHED
+
+
+def test_fathom_with_a_flow_and_its_fallback_is_the_ensemble(
+        tmp_path, fake_target, quick_flow, monkeypatch):
+    pytest.importorskip("elome.fathom")
+    logs = []
+    assert pipeline.run(_args(tmp_path, fathom=True, flow=True),
+                        log=logs.append) in FINISHED
+    state = outputs.load_resume(str(tmp_path), "KOI-1.01", "lineph")
+    assert state.fathom and state.flow and state.sampler == "ensemble"
+    monkeypatch.setattr(pipeline, "FLOW_MIN_EFFICIENCY", 2.0)  # never met
+    logs = []
+    assert pipeline.run(_args(tmp_path / "b", fathom=True, flow=True),
+                        log=logs.append) in FINISHED
+    assert any("uses the ensemble (--fathom) instead" in l for l in logs)
+    state = outputs.load_resume(str(tmp_path / "b"), "KOI-1.01", "lineph")
+    assert state.fathom and state.flow_refused and state.sampler == "ensemble"
+
+
+@pytest.mark.parametrize("over,pattern", [
+    (dict(modes=("ttv",)), "LinEph fit only"),
+    (dict(oblate=True, law="hybrid4"), "round planets"),
+    (dict(ld="collapsed"), "sampled limb darkening"),
+    (dict(b_prior="box"), "bprior=box"),
+    (dict(geometry="chord"), "circular"),
+    (dict(mle=True), "does not sample"),
+])
+def test_fathom_refusals_reach_the_pipeline(tmp_path, fake_target, over,
+                                            pattern):
+    with pytest.raises(SystemExit, match=pattern):
+        pipeline.run(_args(tmp_path, fathom=True, **over), log=lambda m: None)
+    assert not any(tmp_path.iterdir())
+
+
+def test_fathom_is_the_default_for_a_fresh_lineph_fit(
+        tmp_path, fake_target, quick_ensemble):
+    """With neither --fathom nor --nofathom, a fresh LinEph fit samples
+    fathom coordinates with the ensemble."""
+    pytest.importorskip("elome.fathom")
+    logs = []
+    assert pipeline.run(_args(tmp_path, fathom=None), log=logs.append) \
+        in FINISHED
+    assert any("coordinates: fathom" in l for l in logs)
+    state = outputs.load_resume(str(tmp_path), "KOI-1.01", "lineph")
+    assert state.fathom and state.sampler == "ensemble"
+
+
+def test_the_default_resumes_a_lineage_in_its_own_coordinates(
+        tmp_path, fake_target, quick_ensemble):
+    """A lineage started without fathom (as before 0.1.112, or with
+    --nofathom) extends under the default without fathom; one started in
+    fathom coordinates extends in them; an explicit flag still guards."""
+    pytest.importorskip("elome.fathom")
+    a, b = tmp_path / "a", tmp_path / "b"
+    assert pipeline.run(_args(a, fathom=False), log=lambda m: None) \
+        in FINISHED
+    assert pipeline.run(_args(a, fathom=None, extend1=True),
+                        log=lambda m: None) in FINISHED
+    state = outputs.load_resume(str(a), "KOI-1.01", "lineph")
+    assert not state.fathom and state.sampler == "chees"
+    with pytest.raises(SystemExit, match="fathom=False"):
+        pipeline.run(_args(a, fathom=True, extend1=True), log=lambda m: None)
+
+    assert pipeline.run(_args(b, fathom=None), log=lambda m: None) \
+        in FINISHED
+    assert pipeline.run(_args(b, fathom=None, extend1=True),
+                        log=lambda m: None) in FINISHED
+    assert outputs.load_resume(str(b), "KOI-1.01", "lineph").fathom
+    with pytest.raises(SystemExit, match="fathom=True"):
+        pipeline.run(_args(b, fathom=False, extend1=True), log=lambda m: None)
+
+
+@pytest.mark.parametrize("argv,on", [
+    ([], True),
+    (["--sampler=ensemble"], True),
+    (["--nongrazing"], True),
+    (["--law=hybrid4"], True),
+    (["--modes=ttv"], True),        # not refused; no LinEph fit runs
+    (["--nofathom"], False),
+    (["--sampler=chees"], False),
+    (["--flow"], False),
+    (["--oblate", "--law=hybrid4", "--modes=lineph"], False),
+    (["--ld=collapsed", "--modes=lineph"], False),
+    (["--bprior=box"], False),
+    (["--geometry=chord"], False),
+])
+def test_where_the_default_fathom_applies(argv, on):
+    """The default turns itself off, without refusing, wherever --fathom
+    would be refused or the user chose what it replaces."""
+    a = cli.parse_args(["--KOI-1.01"] + argv)
+    assert a.fathom is (False if "--nofathom" in argv else None)
+    assert pipeline._use_fathom("lineph", a) is on
+    assert pipeline._use_fathom("ttv", a) is False
+
+
+def test_fathom_and_nofathom_contradict():
+    with pytest.raises(SystemExit, match="contradict"):
+        cli.parse_args(["--KOI-1.01", "--fathom", "--nofathom"])
+    with pytest.raises(SystemExit, match="bprior=box"):
+        cli.parse_args(["--KOI-1.01", "--fathom", "--bprior=box"])
+    assert cli.parse_args(["--KOI-1.01", "--bprior=box"]).fathom is None

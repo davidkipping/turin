@@ -13,6 +13,7 @@ either an approximation or a mistake (see ``docs/hurin-differences.md``).
 
 from __future__ import annotations
 
+import copy
 import difflib
 import math
 import os
@@ -52,6 +53,8 @@ _BOOL_FLAGS = {
     "--oblate": "oblate",
     "--mle": "mle",
     "--flow": "flow",
+    "--fathom": "fathom",
+    "--nofathom": "no_fathom",
 }
 _VALUE_FLAGS = {
     "--chains": "chains",
@@ -100,7 +103,9 @@ usage: turin --KOI-448.02 [options]
                           figures made by an older turin)
 
   --chains=N              sampling chains (default 512, raised to 4*dim)
-  --sampler=chees|ensemble  gradient-based (default) or gradient-free
+  --sampler=chees|ensemble  gradient-based (default) or gradient-free; the
+                          LinEph fit runs the ensemble in fathom coordinates
+                          unless --sampler=chees is given (see --fathom)
   --warmup=N              warmup iterations (default 800)
   --samples=N --max-samples=N
   --leapfrog=N            ChEES trajectory cap (default 128)
@@ -124,6 +129,20 @@ usage: turin --KOI-448.02 [options]
                           flow missed rare timing modes and failed from ~40
                           dimensions. Not with --oblate, --ld=collapsed,
                           --mle or Gaia targets (not measured there)
+  --fathom / --nofathom   the LinEph fit samples elome's fathom coordinates
+                          (log depth, chord, log T14) in place of k, beta,
+                          T14, with the Jacobian that keeps turin's prior
+                          and products exactly, always with the ensemble
+                          (--chains walkers, stretch + DE moves): elome
+                          built them for ensemble samplers, not HMC.
+                          **On by default** (0.1.112) wherever it can run;
+                          off by itself with --flow, --sampler=chees,
+                          --oblate, --ld=collapsed, --bprior=box,
+                          --geometry=chord, --mle or Gaia targets, and a
+                          resumed fit keeps the coordinates it started in.
+                          --fathom insists (and refuses those
+                          combinations); --nofathom gives the old default
+                          (ChEES in k, beta, T14). The TTV fit is unchanged
 
   --bprior=transiting|nongrazing|box   (b, k) prior (default transiting)
   --nongrazing            alias for --bprior=nongrazing
@@ -273,6 +292,11 @@ class Args:
     mle: bool = False
     #: --flow: the LinEph fit samples in a trained flow's coordinates
     flow: bool = False
+    #: the LinEph fit samples elome's fathom coordinates: True (--fathom,
+    #: insisted on), False (--nofathom) or None (the default: on wherever
+    #: :func:`fathom_auto` allows, or as a resumed lineage was started)
+    fathom: bool | None = None
+    no_fathom: bool = False
     #: Gaussian prior on log10(rho*/kg m^-3): (mean, sigma), or None
     rhostar: tuple | None = None
     modes: tuple = MODES
@@ -287,6 +311,9 @@ class Args:
     lcfile: str | None = None
     #: whether --modes was given (a Gaia target's default is LinEph alone)
     modes_given: bool = False
+    #: whether --sampler was given (an explicit --sampler=chees turns the
+    #: default --fathom off)
+    sampler_given: bool = False
 
     @property
     def ttv_max_days(self):
@@ -335,11 +362,16 @@ def parse_args(argv=None):
             if key in _VALUE_FLAGS:
                 _assign(args, _VALUE_FLAGS[key], key, value)
                 args.modes_given |= key == "--modes"
+                args.sampler_given |= key == "--sampler"
                 continue
         _fail(f"unrecognized argument {token!r}", token, vocabulary)
 
     if args.nongrazing:
         args.b_prior = "nongrazing"
+    if args.no_fathom:
+        if args.fathom:
+            _fail("--fathom and --nofathom contradict each other")
+        args.fathom = False
     if is_gaia_target(args.target) and not args.modes_given:
         args.modes = ("lineph",)
     if args.mle and args.ld is not None:
@@ -359,7 +391,7 @@ def parse_args(argv=None):
         _choice("modes", mode, MODES)
     problem = (gaia_problem(args) or mle_problem(args) or oblate_problem(args)
                or law_problem(args) or collapsed_ld_problem(args)
-               or flow_problem(args))
+               or flow_problem(args) or fathom_problem(args))
     if problem:
         _fail(problem)
     if args.tag is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", args.tag):
@@ -525,6 +557,48 @@ def flow_problem(args):
     if getattr(args, "ld", "sampled") == "collapsed":
         return "--flow has not been measured with --ld=collapsed"
     return None
+
+
+def fathom_problem(args):
+    """Why ``--fathom`` cannot run in this combination, or None. Checked
+    here and again by the pipeline."""
+    if getattr(args, "fathom", None) is not True:
+        return None
+    if getattr(args, "mle", False):
+        return "--fathom is a sampling coordinate system; --mle does not sample"
+    if is_gaia_target(getattr(args, "target", None)):
+        return ("--fathom is not available for Gaia targets: their LinEph "
+                "moves act in the default coordinates")
+    if "lineph" not in args.modes:
+        return ("--fathom applies to the LinEph fit only, and --modes leaves "
+                "it out")
+    if getattr(args, "oblate", False):
+        return "--fathom is for round planets; elome's map has no oblateness"
+    if getattr(args, "ld", "sampled") == "collapsed":
+        return ("--fathom needs sampled limb darkening: the depth coordinate "
+                "depends on it, so it cannot be integrated out")
+    if getattr(args, "b_prior", "transiting") == "box":
+        return ("--fathom covers transiting chords only, and --bprior=box "
+                "reaches b = 2")
+    if getattr(args, "geometry", "circular") != "circular":
+        return "--fathom needs --geometry=circular (elome's circular orbit)"
+    return None
+
+
+def fathom_auto(args):
+    """Whether the default (``fathom=None``) samples a fresh LinEph fit in
+    fathom coordinates: wherever ``--fathom`` could run, unless the user
+    chose something it replaces (``--flow``, which in fathom coordinates
+    trained worse, or an explicit ``--sampler=chees``)."""
+    if getattr(args, "flow", False):
+        return False
+    if (getattr(args, "sampler_given", False)
+            and getattr(args, "sampler", "chees") != "ensemble"):
+        return False
+    probe = copy.copy(args)
+    probe.fathom = True
+    probe.modes = ("lineph",)
+    return fathom_problem(probe) is None
 
 
 def law_problem(args):

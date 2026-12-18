@@ -416,6 +416,9 @@ class ResumeState:
     #: this lineage was sampled without it; a resume with ``--flow``
     #: continues it that way rather than refusing.
     flow_refused: bool = False
+    #: ``--fathom``: u held elome's fathom coordinates in k's, beta's and
+    #: T14's columns. False for every state written before it existed.
+    fathom: bool = False
 
     def check_box(self, box):
         """Refuse to continue a Gaia lineage sampled in a different
@@ -443,8 +446,9 @@ class ResumeState:
 
     #: ``flow`` before ``sampler``: --flow changes the sampler too, and the
     #: flow is the choice the user made
-    GUARDS = ("b_prior", "profile_mode", "geometry", "flow", "sampler",
-              "ttv_max", "gibbsgrid", "ld", "law", "oblate", "rhostar")
+    GUARDS = ("b_prior", "profile_mode", "geometry", "flow", "fathom",
+              "sampler", "ttv_max", "gibbsgrid", "ld", "law", "oblate",
+              "rhostar")
 
     def check_model_rev(self, log=None):
         """Refuse to continue chains sampled under an older likelihood.

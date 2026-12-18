@@ -47,7 +47,10 @@ from dataclasses import dataclass
 #: 0.13.1's flow-specific resume tag, 0.13.3's training-set fixes (repeated
 #: rows kept, lost walkers left out) and 0.14.0's ``Flow.save`` keeping the
 #: report and pool, which a resumed fit logs and starts from.
-MIN_ANVIL = (0, 14, 0)
+#: 0.15.0 since turin 0.1.112: the ensemble's default moves are stretch and
+#: differential evolution, half each (stretch alone before), which the
+#: default --fathom LinEph fit relies on; developed and tested on 0.16.0.
+MIN_ANVIL = (0, 15, 0)
 
 UPGRADE_HINT = ('pip install -U "anvil-mcmc @ '
                 'git+https://github.com/davidkipping/anvil.git"')
@@ -57,6 +60,10 @@ UPGRADE_HINT = ('pip install -U "anvil-mcmc @ '
 #: so turin 0.1.67's ``q1..q4`` would mean something else there; the gate
 #: refuses rather than fail on the import inside a fit.
 MIN_ELOME_HYBRID4 = (0, 17, 0)
+#: The oldest elome with fathom coordinates (``elome.fathom``; 0.28.0, and
+#: 0.28.1 rejects r >= 1 and an overflowing exp(-zeta) in the map), for
+#: ``--fathom`` (:func:`require_elome_for_fathom`).
+MIN_ELOME_FATHOM = (0, 28, 1)
 
 #: The install command for elome. Separate constant on purpose: pointing a
 #: missing-elome message at the anvil command sends the reader to the wrong
@@ -104,6 +111,20 @@ def require_elome_for_law(law):
             f"turin: --law=hybrid4 needs elome >= {need} (hybrid4's weights "
             f"on LDhybrid's curvature basis), but {have} is installed. "
             f"Upgrade with:\n  {ELOME_HINT}")
+
+
+def require_elome_for_fathom(fathom):
+    """Exit with the upgrade command if ``--fathom`` needs a newer elome."""
+    if not fathom:
+        return
+    import elome
+
+    have = getattr(elome, "__version__", "unknown")
+    if version_tuple(have) < MIN_ELOME_FATHOM:
+        need = ".".join(map(str, MIN_ELOME_FATHOM))
+        raise SystemExit(
+            f"turin: --fathom needs elome >= {need} (fathom coordinates), "
+            f"but {have} is installed. Upgrade with:\n  {ELOME_HINT}")
 
 
 @dataclass(frozen=True)

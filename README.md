@@ -689,6 +689,74 @@ the flow's coordinates was worse than the ensemble in the grazing tail.
 Not available with `--oblate`, `--ld=collapsed` (not measured), `--mle` or
 Gaia targets (whose moves act in the target's coordinates).
 
+### Fathom coordinates for LinEph (the default since 0.1.112)
+
+elome (>= 0.28) defines **fathom coordinates** for a round planet on a
+circular orbit: `log_depth` (the log of the mid-transit depth, the occulted
+area times the limb darkening under the planet's centre), `zeta` (where the
+chord crosses the star: `b/(1+k) = exp(-exp(-zeta))` when not grazing,
+continuing through a grazing chord to external tangency), and `log_t14`.
+They are what a light curve measures most directly, so the posterior is far
+less curved in them than in `(k, b, T14)`. **Since 0.1.112 the LinEph fit
+samples them by default**, in place of `k`, `beta` and `T14`, with the
+ensemble (stretch and differential-evolution moves, half each: anvil's
+default since its 0.15.0).
+
+The default turns itself off, without complaint, wherever it cannot run or
+the user chose what it replaces: `--flow`, an explicit `--sampler=chees`,
+`--oblate`, `--ld=collapsed`, `--bprior=box`, `--geometry=chord`, `--mle`
+and Gaia targets. A resumed or extended fit keeps the coordinates it started
+in, so a lineage begun before 0.1.112 carries on with ChEES. `--nofathom`
+gives the old default (ChEES in `k`, `beta`, `T14`); `--fathom` insists on
+fathom coordinates and refuses the combinations above.
+
+It is a change of coordinates only. turin's priors are unchanged: the
+density carries the Jacobian from the fathom coordinates to turin's own
+`(k, beta, T14)`, and turin's boxes become a mask. elome supplies the
+Jacobian to `(k, b, ln rho*)`; turin converts it to `(k, beta, T14)`
+(`turin/fathom.py` derives the conversion, and the tests check it against a
+finite-difference Jacobian, and check that sampling the prior alone in these
+coordinates gives turin's prior). The draws are recorded in turin's
+coordinates, so every product is the usual one, and R-hat and ESS are
+judged on `k`, `beta` and `T14` themselves. An explicit `--fathom` or
+`--nofathom` is a resume guard.
+
+elome built them for ensemble samplers: the map is only once differentiable
+where the chord touches the limb from inside (`b = 1 - k`), and `k`'s box is
+a curved wall in these coordinates, which troubles HMC. So **the LinEph fit
+always samples them with the ensemble** (`--chains` walkers, 512 by
+default; the ensemble's own default of 128 left two of five targets below
+converged), whatever `--sampler` says; with `--flow`, the flow is trained and sampled in them,
+and a flow that trains poorly falls back to the ensemble, not ChEES. The TTV
+fit is unchanged. Not available with `--oblate`, `--ld=collapsed` (the depth
+coordinate depends on the limb darkening), `--bprior=box` (it reaches
+`b = 2`, which does not transit), `--geometry=chord`, `--mle` or Gaia
+targets.
+
+Measured (2026-12-18, elome 0.28.1, anvil 0.14.1's stretch move alone, one
+seed each; the stretch + DE default has not been re-measured on these) on the five Kepler
+LinEph fits that had been hard: KOI-952.05, whose flow is refused
+(importance efficiency 0.021) so it ran on ChEES, and KOI-1515.02, 1141.01,
+2090.01 and 2842.01, whose flow fits stopped at the draw cap a little above
+R-hat 1.01 on `k`:
+
+| target | before | `--fathom` |
+|---|---|---|
+| KOI-952.05 | ChEES, converged, 9,839 s | converged, R-hat 1.0070, 772 s |
+| KOI-1515.02 | flow, R-hat 1.0116, 476 s | converged, R-hat 1.0093, 261 s |
+| KOI-1141.01 | flow, R-hat 1.0120, 1,100 s | converged, R-hat 1.0046, 413 s |
+| KOI-2090.01 | flow, R-hat 1.0212, 602 s | converged, R-hat 1.0069, 307 s |
+| KOI-2842.01 | flow, R-hat 1.0124, 659 s | R-hat 1.0131, 294 s |
+
+Every median agreed with the earlier fit within 0.009 sd, and 16-84% widths
+within 0.976-1.021x. KOI-2842.01 (7.6% of draws grazing) is held up by the
+grazing arm either way. `k`'s far tail (beyond its 99th percentile) differs
+between runs here as it does between seeds of one sampler; quote its
+percentiles. **`--fathom --flow` is not worth it**, as elome found: on
+KOI-952.05 the flow trained in fathom coordinates was worse still
+(efficiency 0.0001), was refused, and the fit fell back to the same
+ensemble 200 s later.
+
 ### Gaia epoch photometry
 
 A Gaia source is a target of the form `--GaiaDR3-<source_id>`. No archive
@@ -792,9 +860,14 @@ values when the shape matters.
 
 --chains=N                   sampling chains (default 512, raised to 4*dim)
 --sampler=chees|ensemble     gradient-based (default) or gradient-free
+                             (LinEph: the ensemble in fathom coordinates
+                             unless --sampler=chees)
 --warmup=N                   warmup iterations (default 800)
 --flow                       LinEph fit in a trained normalizing flow's
                              coordinates, with the ensemble; see above
+--fathom / --nofathom        LinEph fit in elome's fathom coordinates (log
+                             depth, chord, log T14) with the ensemble: on by
+                             default where it applies; see above
 --samples=N --max-samples=N --leapfrog=N --seed=N
 --gibbsgrid=on|off           TTV fits: move chains between timing modes with
                              an exact grid-Gibbs step (default on), see
